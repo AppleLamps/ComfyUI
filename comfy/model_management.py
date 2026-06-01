@@ -1482,6 +1482,15 @@ def cast_to_device(tensor, device, dtype, copy=False):
 PINNED_MEMORY = {}
 TOTAL_PINNED_MEMORY = 0
 MAX_PINNED_MEMORY = -1
+DYNAMIC_VBAR_PREFETCH_PIN_REGISTER_FAILED = 0
+
+def record_dynamic_vbar_prefetch_pin_register_failed():
+    global DYNAMIC_VBAR_PREFETCH_PIN_REGISTER_FAILED
+    DYNAMIC_VBAR_PREFETCH_PIN_REGISTER_FAILED += 1
+
+def get_dynamic_vbar_prefetch_pin_register_failed():
+    return DYNAMIC_VBAR_PREFETCH_PIN_REGISTER_FAILED
+
 if not args.disable_pinned_memory:
     if is_nvidia() or is_amd():
         ram = get_total_memory(torch.device("cpu"))

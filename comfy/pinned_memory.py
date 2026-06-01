@@ -54,6 +54,7 @@ def get_pin(module, subset="weights"):
     comfy.model_management.ensure_pin_registerable(size)
 
     if torch.cuda.cudart().cudaHostRegister(pin.data_ptr(), size, 1) != 0:
+        comfy.model_management.record_dynamic_vbar_prefetch_pin_register_failed()
         comfy.model_management.discard_cuda_async_error()
         return pin
 

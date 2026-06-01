@@ -571,8 +571,8 @@
               "secondTabWidth": 65
             },
             "widgets_values": [
-              1024,
-              1024,
+              768,
+              768,
               1
             ]
           },
@@ -756,9 +756,9 @@
             "widgets_values": [
               0,
               "fixed",
-              30,
+              24,
               4,
-              "er_sde",
+              "euler_a",
               "simple",
               1
             ]
@@ -873,8 +873,8 @@
               "ver": "0.11.0",
               "models": [
                 {
-                  "name": "anima-base-v1.0.safetensors",
-                  "url": "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/diffusion_models/anima-base-v1.0.safetensors",
+                  "name": "anima-preview3-base.safetensors",
+                  "url": "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/diffusion_models/anima-preview3-base.safetensors",
                   "directory": "diffusion_models"
                 }
               ],
@@ -887,7 +887,7 @@
               "secondTabWidth": 65
             },
             "widgets_values": [
-              "anima-base-v1.0.safetensors",
+              "anima-preview3-base.safetensors",
               "default"
             ]
           }

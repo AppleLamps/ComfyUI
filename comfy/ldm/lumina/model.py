@@ -13,6 +13,7 @@ from comfy.ldm.flux.layers import EmbedND
 from comfy.ldm.flux.math import apply_rope
 import comfy.patcher_extension
 import comfy.utils
+import comfy.model_prefetch
 from comfy.ldm.chroma_radiance.layers import NerfEmbedder
 
 
@@ -843,7 +844,9 @@ class NextDiT(nn.Module):
         transformer_options["total_blocks"] = len(self.layers)
         transformer_options["block_type"] = "double"
         img_input = img
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), img.device, transformer_options)
         for i, layer in enumerate(self.layers):
+            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, img.device, layer)
             transformer_options["block_index"] = i
             img = layer(img, mask, freqs_cis, adaln_input, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
             if "double_block" in patches:
@@ -853,6 +856,7 @@ class NextDiT(nn.Module):
                         img[:, cap_size[0]:] = out["img"]
                     if "txt" in out:
                         img[:, :cap_size[0]] = out["txt"]
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, img.device, None)
 
         img = self.final_layer(img, adaln_input, timestep_zero_index=timestep_zero_index)
         img = self.unpatchify(img, img_size, cap_size, return_tensor=x_is_tensor)[:, :, :h, :w]
@@ -1074,7 +1078,9 @@ class NextDiTPixelSpace(NextDiT):
         transformer_options["total_blocks"] = len(self.layers)
         transformer_options["block_type"] = "double"
         img_input = img
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), img.device, transformer_options)
         for i, layer in enumerate(self.layers):
+            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, img.device, layer)
             transformer_options["block_index"] = i
             img = layer(img, mask, freqs_cis, adaln_input, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
             if "double_block" in patches:
@@ -1084,6 +1090,7 @@ class NextDiTPixelSpace(NextDiT):
                         img[:, cap_size[0]:] = out["img"]
                     if "txt" in out:
                         img[:, :cap_size[0]] = out["txt"]
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, img.device, None)
 
         # ---- pixel-space decoder (replaces final_layer + unpatchify) ----
         # img may have padding tokens beyond N; only the first N are real image patches

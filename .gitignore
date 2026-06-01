@@ -5,12 +5,14 @@ __pycache__/
 !/input/example.png
 /models/
 /temp/
+/cache/
 /custom_nodes/
 !custom_nodes/example_node.py.example
 extra_model_paths.yaml
 /.vs
 .vscode/
 .idea/
+/.cursor/
 venv*/
 .venv/
 /web/extensions/*
@@ -19,8 +21,17 @@ venv*/
 /tests-ui/data/object_info.json
 /user/
 *.log
+cache/hf_token
+**/*.part
 web_custom_versions/
 .DS_Store
 filtered-openapi.yaml
 uv.lock
 .comfy_environment
+
+# Local workspace helpers
+/AGENTS.md
+/download_anima_models.py
+/download_starter_models.py
+/run_cpu.bat
+/run_nvidia_gpu.bat
