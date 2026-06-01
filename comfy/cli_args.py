@@ -159,6 +159,10 @@ parser.add_argument("--experimental-pascal-autotune", action="store_true", help=
 parser.add_argument("--pascal-autotune-stats", type=str, default=os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "cache", "pascal_autotune", "telemetry.jsonl")), help="Experimental JSONL output path for Pascal autotune telemetry.")
 parser.add_argument("--disable-pascal-vae-autotile", action="store_true", help="Disable the Pascal autotune VAE full-decode OOM learning policy.")
 parser.add_argument("--disable-pascal-pre-vae-evacuation", action="store_true", help="Disable the Pascal autotune pre-VAE model evacuation policy.")
+parser.add_argument("--disable-pascal-env-tuning", action="store_true", help="Disable the Pascal autotune CUDA env defaults (CUDA_MODULE_LOADING lazy module loading and PYTORCH_CUDA_ALLOC_CONF anti-fragmentation tuning).")
+parser.add_argument("--disable-pascal-channels-last", action="store_true", help="Disable the Pascal autotune channels_last memory format for the diffusion model.")
+parser.add_argument("--disable-pascal-cudnn-autotune", action="store_true", help="Disable the Pascal autotune cuDNN benchmark autotuner (best with a fixed generation resolution).")
+parser.add_argument("--disable-pascal-fp8-unet", action="store_true", help="Disable the Pascal autotune fp8_e4m3fn unet weight storage default (the one quality-affecting default in the bundle).")
 parser.add_argument("--dynamic-vbar-prefetch-depth", type=str, choices=["current", "0", "1", "2", "adaptive"], default="current", help="Experimental dynamic VBAR prefetch mode. current preserves existing behavior, 0 disables prefetch, 1 and 2 use true lookahead, adaptive adjusts between 0 and 2.")
 parser.add_argument("--dynamic-vbar-prefetch-stats", type=str, default=None, help="Experimental JSONL output path for dynamic VBAR prefetch counters.")
 parser.add_argument("--dynamic-vbar-prefetch-vram-floor-mb", type=float, default=None, help="Experimental free VRAM floor in MB for adaptive dynamic VBAR prefetch.")
@@ -308,6 +312,39 @@ if args.experimental_pascal_autotune:
         args.dynamic_vbar_residency_profile = os.path.join(pascal_dir, "vbar_residency_profile.jsonl")
     if not _cli_flag_present("--dynamic-vbar-residency-plan"):
         args.dynamic_vbar_residency_plan = os.path.join(pascal_dir, "vbar_residency_plan.json")
+
+    # CUDA environment defaults. These are read lazily by the CUDA runtime and the
+    # caching allocator on first device use, which happens long after cli_args import,
+    # so setting them here (before torch is imported) is in time. Respect any value
+    # the user already exported.
+    if not args.disable_pascal_env_tuning:
+        # Lazy kernel module loading trims CUDA context init time and resident
+        # context memory, which matters on an 8 GB Pascal card.
+        os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
+        # Bound arena splitting and raise the GC threshold to fight allocator
+        # fragmentation, the common cause of "OOM with free VRAM" on 8 GB cards.
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "garbage_collection_threshold:0.8,max_split_size_mb:128")
+
+    # channels_last lets cuDNN pick NHWC convolution kernels that are more
+    # bandwidth efficient on Pascal. Reuses the existing, tested --force-channels-last path.
+    if not args.disable_pascal_channels_last and not _cli_flag_present("--force-channels-last"):
+        args.force_channels_last = True
+
+    # cuDNN benchmark autotunes convolution algorithms. It retunes on every new input
+    # shape, so it is a win only with a fixed generation resolution. Enable just the
+    # AutoTune fast feature, without enabling any other --fast optimization.
+    if not args.disable_pascal_cudnn_autotune and not _cli_flag_present("--fast"):
+        args.fast.add(PerformanceFeature.AutoTune)
+
+    # fp8_e4m3fn unet weight storage halves UNet weight VRAM versus fp16. Pascal has no
+    # fp8 compute, so weights are upcast in the manual-cast ops (storage-only saving).
+    # This is the one quality-affecting default in the bundle, so it is easy to opt out
+    # of and it never overrides a unet dtype the user chose explicitly.
+    if not args.disable_pascal_fp8_unet and not _cli_flag_present(
+        "--fp32-unet", "--fp64-unet", "--bf16-unet", "--fp16-unet",
+        "--fp8_e4m3fn-unet", "--fp8_e5m2-unet", "--fp8_e8m0fnu-unet",
+    ):
+        args.fp8_e4m3fn_unet = True
 
 def enables_dynamic_vram():
     if args.enable_dynamic_vram:
