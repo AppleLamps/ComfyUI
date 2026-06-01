@@ -12,14 +12,27 @@ PROMPT_TEXT = (
 )
 
 
-def build_prompt(seed, filename_prefix):
+def _unet_node(unet_name, unet_loader):
+    if unet_loader == "UnetLoaderGGUF":
+        return {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": unet_name}}
+    return {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}}
+
+
+def _clip_node(clip_name, clip_loader):
+    loader = "CLIPLoaderGGUF" if clip_loader == "CLIPLoaderGGUF" else "CLIPLoader"
+    return {"class_type": loader, "inputs": {"clip_name": clip_name, "type": "lumina2", "device": "default"}}
+
+
+def build_prompt(seed, filename_prefix, unet_name="z_image_turbo_bf16.safetensors", unet_loader="UNETLoader",
+                 clip_name="qwen_3_4b.safetensors", clip_loader="CLIPLoader",
+                 steps=8, width=1024, height=1024):
     return {
-        "30": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen_3_4b.safetensors", "type": "lumina2", "device": "default"}},
+        "30": _clip_node(clip_name, clip_loader),
         "29": {"class_type": "VAELoader", "inputs": {"vae_name": "ae.safetensors"}},
-        "28": {"class_type": "UNETLoader", "inputs": {"unet_name": "z_image_turbo_bf16.safetensors", "weight_dtype": "default"}},
+        "28": _unet_node(unet_name, unet_loader),
         "27": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["30", 0], "text": PROMPT_TEXT}},
         "33": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["27", 0]}},
-        "13": {"class_type": "EmptySD3LatentImage", "inputs": {"width": 1024, "height": 1024, "batch_size": 1}},
+        "13": {"class_type": "EmptySD3LatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
         "11": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["28", 0], "shift": 3.0}},
         "3": {
             "class_type": "KSampler",
@@ -29,7 +42,7 @@ def build_prompt(seed, filename_prefix):
                 "negative": ["33", 0],
                 "latent_image": ["13", 0],
                 "seed": seed,
-                "steps": 8,
+                "steps": steps,
                 "cfg": 1.0,
                 "sampler_name": "res_multistep",
                 "scheduler": "simple",
@@ -75,9 +88,11 @@ def wait_for_prompt(server, prompt_id, timeout_seconds):
         time.sleep(5)
 
 
-def run_once(server, seed, label, timeout_seconds):
+def run_once(server, seed, label, timeout_seconds, unet_name="z_image_turbo_bf16.safetensors", unet_loader="UNETLoader",
+             clip_name="qwen_3_4b.safetensors", clip_loader="CLIPLoader", steps=8, width=1024, height=1024):
     client_id = str(uuid.uuid4())
-    prompt = build_prompt(seed, f"zimage_warm_benchmark_{label}")
+    prompt = build_prompt(seed, f"zimage_warm_benchmark_{label}", unet_name=unet_name, unet_loader=unet_loader,
+                          clip_name=clip_name, clip_loader=clip_loader, steps=steps, width=width, height=height)
     prompt_id = queue_prompt(server, prompt, client_id)
     return wait_for_prompt(server, prompt_id, timeout_seconds)
 
@@ -90,19 +105,36 @@ def main():
     parser.add_argument("--seed", type=int, default=123456789)
     parser.add_argument("--measured-runs", type=int, default=1)
     parser.add_argument("--timeout-seconds", type=int, default=1800)
+    parser.add_argument("--unet-name", default="z_image_turbo_bf16.safetensors")
+    parser.add_argument("--unet-loader", default="UNETLoader", choices=["UNETLoader", "UnetLoaderGGUF"])
+    parser.add_argument("--clip-name", default="qwen_3_4b.safetensors")
+    parser.add_argument("--clip-loader", default="CLIPLoader", choices=["CLIPLoader", "CLIPLoaderGGUF"])
+    parser.add_argument("--steps", type=int, default=8)
+    parser.add_argument("--width", type=int, default=1024)
+    parser.add_argument("--height", type=int, default=1024)
     args = parser.parse_args()
 
+    def _do_run(seed, label, kind):
+        result = run_once(args.server, seed, label, args.timeout_seconds,
+                          unet_name=args.unet_name, unet_loader=args.unet_loader,
+                          clip_name=args.clip_name, clip_loader=args.clip_loader,
+                          steps=args.steps, width=args.width, height=args.height)
+        result["run_kind"] = kind
+        result["mode_label"] = args.mode_label
+        result["unet_name"] = args.unet_name
+        result["unet_loader"] = args.unet_loader
+        result["clip_name"] = args.clip_name
+        result["clip_loader"] = args.clip_loader
+        result["steps"] = args.steps
+        result["width"] = args.width
+        result["height"] = args.height
+        return result
+
     results = []
-    warmup = run_once(args.server, args.seed, f"{args.mode_label}_warmup", args.timeout_seconds)
-    warmup["run_kind"] = "warmup"
-    warmup["mode_label"] = args.mode_label
-    results.append(warmup)
+    results.append(_do_run(args.seed, f"{args.mode_label}_warmup", "warmup"))
 
     for index in range(args.measured_runs):
-        measured = run_once(args.server, args.seed + index + 1, f"{args.mode_label}_measured_{index + 1}", args.timeout_seconds)
-        measured["run_kind"] = "measured"
-        measured["mode_label"] = args.mode_label
-        results.append(measured)
+        results.append(_do_run(args.seed + index + 1, f"{args.mode_label}_measured_{index + 1}", "measured"))
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)

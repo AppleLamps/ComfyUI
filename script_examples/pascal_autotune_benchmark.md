@@ -16,6 +16,17 @@ Pascal autotune:
 python .\script_examples\zimage_warm_benchmark.py --mode-label pascal_autotune --measured-runs 3
 ```
 
+GGUF weights (Q4_K_M DiT + IQ4_XS encoder, fits in VRAM so the DiT stops streaming). Requires `custom_nodes/ComfyUI-GGUF` and the two .gguf files; see the GGUF section in `TESTING.md`. `--cache-lru 8` keeps the text-encoder result cached so same-prompt repeats skip the encoder:
+
+```powershell
+.\run_nvidia_gpu.bat --lowvram --use-pytorch-cross-attention --cache-lru 8 --log-stdout
+python .\script_examples\zimage_warm_benchmark.py --mode-label gguf_full_lru `
+  --unet-loader UnetLoaderGGUF --unet-name z_image_turbo-Q4_K_M.gguf `
+  --clip-loader CLIPLoaderGGUF --clip-name Qwen_3_4b-imatrix-IQ4_XS.gguf --measured-runs 3
+```
+
+On the GTX 1070 Ti this took the measured repeat wall time from ~560 s (safetensors bf16) to ~220 s.
+
 Default telemetry files:
 
 ```text

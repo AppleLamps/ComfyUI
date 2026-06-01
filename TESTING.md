@@ -236,6 +236,73 @@ Compare:
 - VAE autotile events
 - pre-VAE evacuation events
 
+### GGUF weight quantization (Z-Image)
+
+Files:
+
+- `custom_nodes/ComfyUI-GGUF` (city96 loader, installed separately)
+- `models/diffusion_models/z_image_turbo-Q4_K_M.gguf`
+- `models/text_encoders/Qwen_3_4b-imatrix-IQ4_XS.gguf`
+- `script_examples/zimage_warm_benchmark.py`
+- `run_nvidia_gpu.bat`
+
+Root cause this addresses:
+
+- On the GTX 1070 Ti the Z-Image working set is 12.3 GB (`z_image_turbo_bf16`) + 8.0 GB (`qwen_3_4b`) = 20.3 GB.
+- That fits in neither 8 GB VRAM nor the ~8.6 GB of free system RAM, and the models live on a 7200-rpm SATA HDD (`D:`).
+- The dynamic VBAR path therefore re-reads weights from the HDD at about 87 MB/s every step. Profiled transfer time (616 s) matched wall time (560 s): the run was disk-I/O-bound, not compute-bound or PCIe-bound.
+
+What it does:
+
+- Quantizing the diffusion model to Q4_K_M (4.98 GB) lets it fully load into VRAM (`full load: True`), which removes per-step weight streaming. Per-step time drops from ~57 s/step to ~25 s/step.
+- Quantizing the Qwen3-4B text encoder to imatrix IQ4_XS (2.27 GB) brings the whole working set to ~7.1 GB, which is RAM-resident.
+- The image stays coherent and on-prompt at these quant levels (verified visually on the standard cabin/lake prompt).
+
+Setup:
+
+```powershell
+git clone https://github.com/city96/ComfyUI-GGUF.git custom_nodes\ComfyUI-GGUF
+.\venv\Scripts\python.exe -m pip install "gguf>=0.13.0" sentencepiece protobuf
+.\venv\Scripts\python.exe -c "from huggingface_hub import hf_hub_download; hf_hub_download('jayn7/Z-Image-Turbo-GGUF','z_image_turbo-Q4_K_M.gguf',local_dir='models/diffusion_models',local_dir_use_symlinks=False)"
+.\venv\Scripts\python.exe -c "from huggingface_hub import hf_hub_download; hf_hub_download('worstplayer/Z-Image_Qwen_3_4b_text_encoder_GGUF','Qwen_3_4b-imatrix-IQ4_XS.gguf',local_dir='models/text_encoders',local_dir_use_symlinks=False)"
+```
+
+In a workflow: replace `UNETLoader` with `UnetLoaderGGUF` (select the .gguf) and `CLIPLoader` with `CLIPLoaderGGUF` (keep type `lumina2`).
+
+Benchmark flags (added, default behavior unchanged):
+
+```powershell
+.\run_nvidia_gpu.bat --lowvram --use-pytorch-cross-attention --cache-lru 8 --log-stdout
+python .\script_examples\zimage_warm_benchmark.py --mode-label gguf_full_lru `
+  --unet-loader UnetLoaderGGUF --unet-name z_image_turbo-Q4_K_M.gguf `
+  --clip-loader CLIPLoaderGGUF --clip-name Qwen_3_4b-imatrix-IQ4_XS.gguf `
+  --measured-runs 2 --output D:\ComfyUI\cache\zimage_warm_benchmark_gguf.jsonl
+```
+
+Measured results (1024x1024, 8 steps, res_multistep, same prompt and seed policy):
+
+| Config | Cold warmup | Repeat measured | Per-step |
+| --- | --- | --- | --- |
+| Safetensors bf16, residency enforce (baseline) | 575 s | 560 s | ~57 s/step |
+| GGUF DiT + GGUF encoder, RAM pressure cache | 281 s | 265 s | ~25 s/step |
+| GGUF DiT + GGUF encoder, `--cache-lru 8` | 345 s | 220 s | ~25.8 s/step |
+
+Notes:
+
+- `--cache-lru 8` keeps the `CLIPTextEncode` result cached so the 8 GB-class encoder is not reloaded on same-prompt repeats (encoder load count 1 instead of per-run). It only helps when the prompt is unchanged and uses more RAM, so it is a per-session flag rather than a default in `run_nvidia_gpu.bat`.
+- After this change the run is compute-bound (~206 s of the 220 s wall is pure DiT sampling). Further gains require lower resolution, fewer steps, or per-step compute work (GGUF dequant cost, attention without flash, DP4A), not I/O work.
+
+### Persistent CUDA kernel cache
+
+Files:
+
+- `run_nvidia_gpu.bat`
+
+What it does:
+
+- Sets `CUDA_CACHE_PATH=D:\ComfyUI\cache\cuda_kernel_cache` and `CUDA_CACHE_MAXSIZE` (4 GB) so PTX-JIT-compiled kernels persist across runs.
+- On Pascal many kernels ship as PTX and are JIT-compiled on every cold start without a persistent cache. This is startup-only and does not change runtime behavior.
+
 ## Unit Test Commands
 
 Syntax check:
