@@ -157,6 +157,10 @@ parser.add_argument("--fast-disk", action="store_true", help="Prefer disk-backed
 parser.add_argument("--dynamic-vbar-prefetch-depth", type=str, choices=["current", "0", "1", "2", "adaptive"], default="current", help="Experimental dynamic VBAR prefetch mode. current preserves existing behavior, 0 disables prefetch, 1 and 2 use true lookahead, adaptive adjusts between 0 and 2.")
 parser.add_argument("--dynamic-vbar-prefetch-stats", type=str, default=None, help="Experimental JSONL output path for dynamic VBAR prefetch counters.")
 parser.add_argument("--dynamic-vbar-prefetch-vram-floor-mb", type=float, default=None, help="Experimental free VRAM floor in MB for adaptive dynamic VBAR prefetch.")
+parser.add_argument("--dynamic-vbar-residency-mode", type=str, choices=["off", "profile"], default="off", help="Experimental dynamic VBAR residency mode. profile records advisory hot-block residency samples without enforcing residency.")
+parser.add_argument("--dynamic-vbar-residency-profile", type=str, default=None, help="Experimental JSONL output path for dynamic VBAR residency profiling samples.")
+parser.add_argument("--dynamic-vbar-residency-plan", type=str, default=None, help="Experimental JSON output path for the advisory dynamic VBAR residency plan.")
+parser.add_argument("--dynamic-vbar-residency-budget-mb", type=float, default=None, help="Experimental VRAM budget in MB for advisory dynamic VBAR residency plan generation.")
 
 parser.add_argument("--force-non-blocking", action="store_true", help="Force ComfyUI to use non-blocking operations for all applicable tensors. This may improve performance on some non-Nvidia systems but can cause issues with some workflows.")
 

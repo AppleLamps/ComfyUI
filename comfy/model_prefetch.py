@@ -9,6 +9,7 @@ import comfy.memory_management
 import comfy.model_management
 import comfy.ops
 import comfy.pinned_memory
+import comfy.vbar_residency
 
 PREFETCH_QUEUES = []
 
@@ -64,7 +65,10 @@ def _legacy_prefetch_queue_pop(queue, device, module):
         offload_stream = comfy.ops.cast_modules_with_vbar(comfy_modules, None, device, None, True)
         if not comfy.model_management.args.fast_disk:
             comfy.model_management.ensure_pin_registerable(registerable_size)
+        profile_sync_start = time.perf_counter() if comfy.vbar_residency.enabled() and offload_stream is not None else None
         comfy.model_management.sync_stream(device, offload_stream)
+        if profile_sync_start is not None:
+            comfy.vbar_residency.record_sync_wait_modules(comfy_modules, device, (time.perf_counter() - profile_sync_start) * 1000.0)
         queue[0] = (offload_stream, (prefetch, comfy_modules))
 
 
@@ -168,7 +172,9 @@ class AdaptivePrefetchQueue:
         if entry.offload_stream is not None:
             start = time.perf_counter()
             comfy.model_management.sync_stream(self.device, entry.offload_stream)
-            self.wait_stream_samples.append((time.perf_counter() - start) * 1000.0)
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            comfy.vbar_residency.record_sync_wait_modules(entry.comfy_modules, self.device, elapsed_ms)
+            self.wait_stream_samples.append(elapsed_ms)
             self.stats["avg_wait_stream_ms"] = sum(self.wait_stream_samples) / len(self.wait_stream_samples)
 
         self.last_consumed = entry

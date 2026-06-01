@@ -19,6 +19,7 @@
 import torch
 import logging
 import contextlib
+import time
 import comfy.model_management
 from comfy.cli_args import args, PerformanceFeature
 import comfy.float
@@ -26,6 +27,7 @@ import json
 import comfy.memory_management
 import comfy.pinned_memory
 import comfy.utils
+import comfy.vbar_residency
 
 import comfy_aimdo.model_vbar
 import comfy_aimdo.torch
@@ -89,6 +91,7 @@ def materialize_meta_param(s, param_keys):
 
 # FIXME: add n=1 cache hit fast path
 def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blocking):
+    profile_start = time.perf_counter() if comfy.vbar_residency.enabled() else None
     offload_stream = None
     cast_buffer = None
     cast_buffer_offset = 0
@@ -205,12 +208,17 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
         prefetch["needs_cast"] = needs_cast
         s._prefetch = prefetch
 
+    if profile_start is not None:
+        elapsed_ms = (time.perf_counter() - profile_start) * 1000.0
+        comfy.vbar_residency.record_cast(comfy_modules, device, elapsed_ms, offload_stream=offload_stream)
     return offload_stream
 
 
 def resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, want_requant):
+    profile_start = time.perf_counter() if comfy.vbar_residency.enabled() else None
 
     prefetch = getattr(s, "_prefetch", None)
+    profile_resident = bool(prefetch.get("resident", False)) if profile_start is not None and prefetch is not None else None
 
     if prefetch["resident"]:
         weight = s._v_weight
@@ -275,6 +283,9 @@ def resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, w
     if prefetch["signature"] is not None:
         prefetch["resident"] = True
 
+    if profile_start is not None:
+        elapsed_ms = (time.perf_counter() - profile_start) * 1000.0
+        comfy.vbar_residency.record_resolve(s, device, elapsed_ms, resident=profile_resident)
     return weight, bias
 
 
@@ -319,7 +330,11 @@ def cast_bias_weight(s, input=None, dtype=None, device=None, bias_dtype=None, of
         offload_device = None
         if not prefetched:
             offload_stream = cast_modules_with_vbar([s], dtype, device, bias_dtype, non_blocking)
+            profile_sync_start = time.perf_counter() if comfy.vbar_residency.enabled() and offload_stream is not None else None
             comfy.model_management.sync_stream(device, offload_stream)
+            if profile_sync_start is not None:
+                elapsed_ms = (time.perf_counter() - profile_sync_start) * 1000.0
+                comfy.vbar_residency.record_sync_wait(s, device, elapsed_ms)
 
         weight, bias = resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, want_requant)
 

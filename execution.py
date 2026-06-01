@@ -17,6 +17,7 @@ from comfy.cli_args import args
 import comfy.memory_management
 import comfy.model_management
 import comfy.model_prefetch
+import comfy.vbar_residency
 import comfy_aimdo.model_vbar
 
 from latent_preview import set_preview_method
@@ -744,6 +745,7 @@ class PromptExecutor:
         self.add_message("execution_start", { "prompt_id": prompt_id}, broadcast=False)
 
         self._notify_prompt_lifecycle("start", prompt_id)
+        comfy.vbar_residency.start_prompt(prompt_id)
         ram_headroom = int(self.cache_args["ram"] * (1024 ** 3))
         ram_inactive_headroom = int(self.cache_args["ram_inactive"] * (1024 ** 3))
         pressure_cache = self.cache_type in (CacheType.RAM_PRESSURE, CacheType.VRAM_DEMOTE)
@@ -850,6 +852,7 @@ class PromptExecutor:
         finally:
             if hasattr(self.caches.outputs, "flush_demote_stats"):
                 self.caches.outputs.flush_demote_stats()
+            comfy.vbar_residency.finish_prompt()
             comfy.memory_management.set_ram_cache_release_state(None, 0)
             self._notify_prompt_lifecycle("end", prompt_id)
 
