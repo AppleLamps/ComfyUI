@@ -8,6 +8,7 @@ import comfy_aimdo.model_vbar
 import comfy.memory_management
 import comfy.model_management
 import comfy.ops
+import comfy.perf_telemetry
 import comfy.pinned_memory
 import comfy.vbar_residency
 
@@ -24,6 +25,7 @@ def cleanup_prefetched_modules(comfy_modules):
             if lowvram_fn is not None:
                 lowvram_fn.clear_prepared()
         if prefetch["signature"] is not None:
+            comfy.vbar_residency.check_pressure()
             comfy_aimdo.model_vbar.vbar_unpin(s._v)
         delattr(s, "_prefetch")
 
@@ -299,6 +301,7 @@ class AdaptivePrefetchQueue:
             self.depth = min(2, self.depth + 1)
 
     def _flush_stats(self):
+        comfy.perf_telemetry.record_prefetch_stats(self.stats, mode=self.mode, final_depth=self.depth)
         path = getattr(comfy.model_management.args, "dynamic_vbar_prefetch_stats", None)
         if not path:
             return

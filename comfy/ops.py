@@ -404,8 +404,9 @@ def uncast_bias_weight(s, weight, bias, offload_stream):
     device=None
     #FIXME: This is really bad RTTI
     if weight_a is not None and not isinstance(weight_a, torch.Tensor):
-        comfy_aimdo.model_vbar.vbar_unpin(s._v)
         device = weight_a
+        comfy.vbar_residency.check_pressure(device)
+        comfy_aimdo.model_vbar.vbar_unpin(s._v)
     if os is None:
         return
     if device is None:

@@ -17,6 +17,7 @@ from comfy.cli_args import args
 import comfy.memory_management
 import comfy.model_management
 import comfy.model_prefetch
+import comfy.perf_telemetry
 import comfy.vbar_residency
 import comfy_aimdo.model_vbar
 
@@ -735,6 +736,7 @@ class PromptExecutor:
         set_preview_method(extra_data.get("preview_method"))
 
         nodes.interrupt_processing(False)
+        self.success = True
 
         if "client_id" in extra_data:
             self.server.client_id = extra_data["client_id"]
@@ -744,6 +746,7 @@ class PromptExecutor:
         self.status_messages = []
         self.add_message("execution_start", { "prompt_id": prompt_id}, broadcast=False)
 
+        comfy.perf_telemetry.prompt_start(prompt_id, cache_type=self.cache_type.name if hasattr(self.cache_type, "name") else self.cache_type)
         self._notify_prompt_lifecycle("start", prompt_id)
         comfy.vbar_residency.start_prompt(prompt_id)
         ram_headroom = int(self.cache_args["ram"] * (1024 ** 3))
@@ -855,6 +858,7 @@ class PromptExecutor:
             comfy.vbar_residency.finish_prompt()
             comfy.memory_management.set_ram_cache_release_state(None, 0)
             self._notify_prompt_lifecycle("end", prompt_id)
+            comfy.perf_telemetry.prompt_end(success=self.success, cache_type=self.cache_type.name if hasattr(self.cache_type, "name") else self.cache_type)
 
 
 async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):

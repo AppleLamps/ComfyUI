@@ -880,6 +880,11 @@ class DemotingVRAMCache(RAMPressureCache):
         self.stats["demoted_entries"] += demoted_entries
 
     def flush_demote_stats(self):
+        try:
+            import comfy.perf_telemetry
+            comfy.perf_telemetry.record_cache_demote_stats(self.stats)
+        except Exception:
+            pass
         if not self.stats_path:
             return
         directory = os.path.dirname(self.stats_path)

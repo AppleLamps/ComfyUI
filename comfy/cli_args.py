@@ -1,6 +1,7 @@
 import argparse
 import enum
 import os
+import sys
 import comfy.options
 
 
@@ -154,13 +155,19 @@ parser.add_argument("--disable-async-offload", action="store_true", help="Disabl
 parser.add_argument("--disable-dynamic-vram", action="store_true", help="Disable dynamic VRAM and use estimate based model loading.")
 parser.add_argument("--enable-dynamic-vram", action="store_true", help="Enable dynamic VRAM on systems where it's not enabled by default.")
 parser.add_argument("--fast-disk", action="store_true", help="Prefer disk-backed dynamic loading and offload over unpinned RAM. Can be faster for users with fast NVME disks.")
+parser.add_argument("--experimental-pascal-autotune", action="store_true", help="Experimental low-VRAM Pascal GPU policy bundle with adaptive VBAR prefetch, VRAM cache demotion, and unified telemetry.")
+parser.add_argument("--pascal-autotune-stats", type=str, default=os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "cache", "pascal_autotune", "telemetry.jsonl")), help="Experimental JSONL output path for Pascal autotune telemetry.")
+parser.add_argument("--disable-pascal-vae-autotile", action="store_true", help="Disable the Pascal autotune VAE full-decode OOM learning policy.")
+parser.add_argument("--disable-pascal-pre-vae-evacuation", action="store_true", help="Disable the Pascal autotune pre-VAE model evacuation policy.")
 parser.add_argument("--dynamic-vbar-prefetch-depth", type=str, choices=["current", "0", "1", "2", "adaptive"], default="current", help="Experimental dynamic VBAR prefetch mode. current preserves existing behavior, 0 disables prefetch, 1 and 2 use true lookahead, adaptive adjusts between 0 and 2.")
 parser.add_argument("--dynamic-vbar-prefetch-stats", type=str, default=None, help="Experimental JSONL output path for dynamic VBAR prefetch counters.")
 parser.add_argument("--dynamic-vbar-prefetch-vram-floor-mb", type=float, default=None, help="Experimental free VRAM floor in MB for adaptive dynamic VBAR prefetch.")
-parser.add_argument("--dynamic-vbar-residency-mode", type=str, choices=["off", "profile"], default="off", help="Experimental dynamic VBAR residency mode. profile records advisory hot-block residency samples without enforcing residency.")
+parser.add_argument("--dynamic-vbar-residency-mode", type=str, choices=["off", "profile", "enforce"], default="off", help="Experimental dynamic VBAR residency mode. profile records advisory hot-block residency samples, enforce keeps selected dynamic VBAR modules resident from a plan.")
 parser.add_argument("--dynamic-vbar-residency-profile", type=str, default=None, help="Experimental JSONL output path for dynamic VBAR residency profiling samples.")
 parser.add_argument("--dynamic-vbar-residency-plan", type=str, default=None, help="Experimental JSON output path for the advisory dynamic VBAR residency plan.")
+parser.add_argument("--dynamic-vbar-residency-enforce-plan", type=str, default=None, help="Experimental JSON input path for opt-in dynamic VBAR residency enforcement.")
 parser.add_argument("--dynamic-vbar-residency-budget-mb", type=float, default=None, help="Experimental VRAM budget in MB for advisory dynamic VBAR residency plan generation.")
+parser.add_argument("--dynamic-vbar-residency-vram-floor-mb", type=float, default=None, help="Experimental free VRAM floor in MB for opt-in dynamic VBAR residency enforcement.")
 
 parser.add_argument("--force-non-blocking", action="store_true", help="Force ComfyUI to use non-blocking operations for all applicable tensors. This may improve performance on some non-Nvidia systems but can cause issues with some workflows.")
 
@@ -277,6 +284,30 @@ elif args.fast == []:
 # '--fast' is provided with a list of performance features, use that list
 else:
     args.fast = set(args.fast)
+
+def _cli_flag_present(*flags):
+    for item in sys.argv[1:]:
+        for flag in flags:
+            if item == flag or item.startswith(flag + "="):
+                return True
+    return False
+
+if args.experimental_pascal_autotune:
+    pascal_dir = os.path.dirname(args.pascal_autotune_stats)
+    if not _cli_flag_present("--dynamic-vbar-prefetch-depth"):
+        args.dynamic_vbar_prefetch_depth = "adaptive"
+    if not _cli_flag_present("--cache-ram", "--cache-classic", "--cache-lru", "--cache-none", "--cache-vram-demote"):
+        args.cache_vram_demote = True
+    if not _cli_flag_present("--cache-vram-demote-stats"):
+        args.cache_vram_demote_stats = os.path.join(pascal_dir, "vram_demote.jsonl")
+    if not _cli_flag_present("--dynamic-vbar-prefetch-stats"):
+        args.dynamic_vbar_prefetch_stats = os.path.join(pascal_dir, "prefetch.jsonl")
+    if not _cli_flag_present("--dynamic-vbar-residency-mode"):
+        args.dynamic_vbar_residency_mode = "profile"
+    if not _cli_flag_present("--dynamic-vbar-residency-profile"):
+        args.dynamic_vbar_residency_profile = os.path.join(pascal_dir, "vbar_residency_profile.jsonl")
+    if not _cli_flag_present("--dynamic-vbar-residency-plan"):
+        args.dynamic_vbar_residency_plan = os.path.join(pascal_dir, "vbar_residency_plan.json")
 
 def enables_dynamic_vram():
     if args.enable_dynamic_vram:

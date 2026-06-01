@@ -1,0 +1,260 @@
+# Pascal Low-VRAM Optimization Testing
+
+This document covers the experimental ComfyUI changes added for NVIDIA Pascal GPUs such as the GTX 1070 Ti 8 GB. All runtime behavior is opt-in through `--experimental-pascal-autotune` or through the individual experimental flags listed below.
+
+## Change Summary
+
+### Pascal autotune bundle
+
+Files:
+
+- `comfy/cli_args.py`
+- `main.py`
+- `execution.py`
+- `nodes.py`
+- `comfy/model_management.py`
+- `comfy/model_prefetch.py`
+- `comfy_execution/caching.py`
+- `comfy/perf_telemetry.py`
+
+What it does:
+
+- Adds `--experimental-pascal-autotune`.
+- When enabled, sets safe Pascal-oriented defaults unless the user explicitly passed an overriding flag:
+  - `--dynamic-vbar-prefetch-depth adaptive`
+  - `--cache-vram-demote`
+  - VBAR residency profiling
+  - JSONL telemetry paths under `D:\ComfyUI\cache\pascal_autotune\`
+- Adds unified telemetry for prompt time, model load time, sampler time, VRAM floor, peak VRAM, pinned memory counters, prefetch stats, cache demotion stats, VAE autotile events, and pre-VAE evacuation events.
+
+How to run:
+
+```powershell
+.\run_nvidia_gpu.bat --lowvram --experimental-pascal-autotune --log-stdout
+```
+
+Primary telemetry:
+
+```text
+D:\ComfyUI\cache\pascal_autotune\telemetry.jsonl
+D:\ComfyUI\cache\pascal_autotune\prefetch.jsonl
+D:\ComfyUI\cache\pascal_autotune\vram_demote.jsonl
+D:\ComfyUI\cache\pascal_autotune\vbar_residency_profile.jsonl
+D:\ComfyUI\cache\pascal_autotune\vbar_residency_plan.json
+```
+
+### Adaptive dynamic VBAR prefetch
+
+Files:
+
+- `comfy/model_prefetch.py`
+- `comfy/pinned_memory.py`
+- `comfy/model_management.py`
+
+What it does:
+
+- Adds adaptive VBAR prefetch depth.
+- Tracks hot, late, discarded, and waited prefetches.
+- Reduces depth when VRAM is low, pin registration fails, pin stealing occurs, or stale prefetches are discarded.
+- Increases depth when prefetches are late and there is no pressure.
+
+Disable:
+
+```powershell
+.\run_nvidia_gpu.bat --lowvram --experimental-pascal-autotune --dynamic-vbar-prefetch-depth current --log-stdout
+```
+
+### Hot-block VBAR residency profiling and enforcement
+
+Files:
+
+- `comfy/vbar_residency.py`
+- `comfy/model_patcher.py`
+- `comfy/ops.py`
+- `comfy/model_prefetch.py`
+- `tests-unit/comfy_test/vbar_residency_test.py`
+
+What it does:
+
+- Profiles dynamic VBAR module transfer, sync wait, resolve time, estimated bytes, module group, dtype, shape, GPU, and reuse count.
+- Writes an advisory residency plan that favors reused diffusion blocks with high transfer or sync cost per byte.
+- Adds optional enforcement mode that keeps selected diffusion modules resident within a budget and disables itself on VRAM or pin pressure.
+
+Profile:
+
+```powershell
+.\run_nvidia_gpu.bat --lowvram --dynamic-vbar-residency-mode profile --dynamic-vbar-residency-profile D:\ComfyUI\cache\pascal_autotune\vbar_residency_profile.jsonl --dynamic-vbar-residency-plan D:\ComfyUI\cache\pascal_autotune\vbar_residency_plan.json --log-stdout
+```
+
+Enforce:
+
+```powershell
+.\run_nvidia_gpu.bat --lowvram --dynamic-vbar-residency-mode enforce --dynamic-vbar-residency-enforce-plan D:\ComfyUI\cache\pascal_autotune\vbar_residency_plan.json --log-stdout
+```
+
+Disable:
+
+```powershell
+.\run_nvidia_gpu.bat --lowvram --dynamic-vbar-residency-mode off --log-stdout
+```
+
+### VRAM demotion cache
+
+Files:
+
+- `execution.py`
+- `comfy_execution/caching.py`
+- `comfy_execution/graph.py`
+- `tests-unit/execution_test/vram_demote_cache_test.py`
+- `tests-unit/execution_test/memory_aware_execution_test.py`
+
+What it does:
+
+- Adds `--cache-vram-demote`.
+- Demotes large cacheable CUDA tensors to CPU when free VRAM falls below a floor.
+- Restores demoted tensors on cache hit.
+- Uses memory-aware graph scheduling so ready nodes that release the most memory can run first.
+
+Run directly:
+
+```powershell
+.\run_nvidia_gpu.bat --lowvram --cache-vram-demote --cache-vram-demote-stats D:\ComfyUI\cache\pascal_autotune\vram_demote.jsonl --log-stdout
+```
+
+Disable:
+
+```powershell
+.\run_nvidia_gpu.bat --lowvram --cache-ram --log-stdout
+```
+
+### Learned VAE auto-tile
+
+Files:
+
+- `comfy/sd.py`
+- `comfy/perf_telemetry.py`
+- `tests-unit/comfy_test/perf_telemetry_test.py`
+
+What it does:
+
+- Under `--experimental-pascal-autotune`, records a VAE full-decode OOM by GPU, VAE class, latent shape, dtype, and memory bucket.
+- If the same signature appears again, skips the known-failing full decode and goes directly to the existing tiled decode path.
+- Does not change image quality. It only avoids repeated failed full-decode attempts.
+
+Disable:
+
+```powershell
+.\run_nvidia_gpu.bat --lowvram --experimental-pascal-autotune --disable-pascal-vae-autotile --log-stdout
+```
+
+Telemetry events:
+
+```text
+vae_decode_oom_autotile_learned
+vae_decode_autotile_skip_full
+```
+
+### Pre-VAE model evacuation
+
+Files:
+
+- `comfy/model_management.py`
+- `comfy/sd.py`
+- `comfy/perf_telemetry.py`
+- `tests-unit/comfy_test/pascal_pre_vae_evacuation_test.py`
+
+What it does:
+
+- Under `--experimental-pascal-autotune`, unloads currently loaded non-VAE models on the VAE device before VAE decode.
+- Keeps the active VAE patcher loaded if present.
+- Clears the CUDA cache after evacuation.
+- Reduces the chance that UNet or text encoder residency blocks VAE decode on 8 GB cards.
+
+Disable:
+
+```powershell
+.\run_nvidia_gpu.bat --lowvram --experimental-pascal-autotune --disable-pascal-pre-vae-evacuation --log-stdout
+```
+
+Telemetry event:
+
+```text
+pre_vae_evacuation
+```
+
+### Z-Image warm benchmark
+
+Files:
+
+- `script_examples/zimage_warm_benchmark.py`
+- `script_examples/pascal_autotune_benchmark.md`
+
+What it does:
+
+- Queues one warmup prompt and one or more measured prompts against an already running ComfyUI server.
+- Uses a fixed Z-Image-Turbo workflow, prompt, resolution, sampler, scheduler, steps, and seed policy.
+- Writes benchmark wall-clock results to JSONL.
+
+Baseline:
+
+```powershell
+.\run_nvidia_gpu.bat --lowvram --log-stdout
+python .\script_examples\zimage_warm_benchmark.py --mode-label baseline --measured-runs 3
+```
+
+Pascal autotune:
+
+```powershell
+.\run_nvidia_gpu.bat --lowvram --experimental-pascal-autotune --log-stdout
+python .\script_examples\zimage_warm_benchmark.py --mode-label pascal_autotune --measured-runs 3
+```
+
+Compare:
+
+- `wall_seconds` in `D:\ComfyUI\cache\zimage_warm_benchmark.jsonl`
+- `prompt_execution_ms`
+- `sampler_ms`
+- `model_load_ms`
+- `free_vram_floor_bytes`
+- `peak_vram_allocated_bytes`
+- pin reuse, steal, suppression, and failure counters
+- `prefetch_consumed_hot`
+- `prefetch_consumed_late`
+- `avg_wait_stream_ms`
+- `cuda_bytes_demoted`
+- `cuda_bytes_restored`
+- `cache_hits_demoted`
+- VAE autotile events
+- pre-VAE evacuation events
+
+## Unit Test Commands
+
+Syntax check:
+
+```powershell
+.\venv\Scripts\python.exe -m py_compile comfy\sd.py comfy\perf_telemetry.py comfy\cli_args.py execution.py comfy\model_management.py nodes.py comfy\model_prefetch.py comfy_execution\caching.py
+```
+
+Focused performance-path test suite:
+
+```powershell
+.\venv\Scripts\python.exe -m pytest tests-unit\comfy_test\perf_telemetry_test.py tests-unit\comfy_test\pascal_pre_vae_evacuation_test.py tests-unit\comfy_test\model_prefetch_test.py tests-unit\comfy_test\vbar_residency_test.py tests-unit\execution_test\vram_demote_cache_test.py tests-unit\execution_test\memory_aware_execution_test.py
+```
+
+Individual tests:
+
+```powershell
+.\venv\Scripts\python.exe -m pytest tests-unit\comfy_test\perf_telemetry_test.py
+.\venv\Scripts\python.exe -m pytest tests-unit\comfy_test\pascal_pre_vae_evacuation_test.py
+.\venv\Scripts\python.exe -m pytest tests-unit\comfy_test\model_prefetch_test.py
+.\venv\Scripts\python.exe -m pytest tests-unit\comfy_test\vbar_residency_test.py
+.\venv\Scripts\python.exe -m pytest tests-unit\execution_test\vram_demote_cache_test.py
+.\venv\Scripts\python.exe -m pytest tests-unit\execution_test\memory_aware_execution_test.py
+```
+
+## Acceptance Criteria
+
+- Existing behavior is unchanged when `--experimental-pascal-autotune` and the individual experimental flags are not used.
+- All focused tests pass.
+- Benchmark runs should use the same model, prompt, resolution, seed policy, sampler, scheduler, and steps for baseline and experiment.
+- A useful result must compare wall-clock benchmark output with telemetry counters, not just image generation time alone.

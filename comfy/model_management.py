@@ -28,8 +28,10 @@ import platform
 import weakref
 import gc
 import os
+import time
 from contextlib import contextmanager, nullcontext
 import comfy.memory_management
+import comfy.perf_telemetry
 import comfy.utils
 import comfy.quant_ops
 import comfy_aimdo.host_buffer
@@ -935,7 +937,27 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
         if vram_set_state == VRAMState.NO_VRAM:
             lowvram_model_memory = 0.1
 
-        loaded_model.model_load(lowvram_model_memory, force_patch_weights=force_patch_weights)
+        model_load_start = time.perf_counter()
+        model_name = model.model.__class__.__name__ if hasattr(model, "model") else model.__class__.__name__
+        try:
+            loaded_model.model_load(lowvram_model_memory, force_patch_weights=force_patch_weights)
+        except Exception as e:
+            comfy.perf_telemetry.record_model_load(
+                model_name,
+                (time.perf_counter() - model_load_start) * 1000.0,
+                success=False,
+                lowvram_model_memory_bytes=lowvram_model_memory,
+                exception_type=e.__class__.__name__,
+            )
+            raise
+        comfy.perf_telemetry.record_model_load(
+            model_name,
+            (time.perf_counter() - model_load_start) * 1000.0,
+            success=True,
+            lowvram_model_memory_bytes=lowvram_model_memory,
+            loaded_weight_memory_bytes=loaded_model.model_loaded_memory(),
+            offloaded_weight_memory_bytes=loaded_model.model_offloaded_memory(),
+        )
         current_loaded_models.insert(0, loaded_model)
     return
 
@@ -1971,6 +1993,64 @@ def soft_empty_cache(force=False):
 def unload_all_models():
     for device in get_all_torch_devices():
         free_memory(1e30, device)
+
+def pascal_pre_vae_evacuation(vae_model, device, memory_required=0):
+    if not getattr(args, "experimental_pascal_autotune", False):
+        return []
+    if getattr(args, "disable_pascal_pre_vae_evacuation", False):
+        return []
+    if device is None or is_device_cpu(device):
+        return []
+    if vae_model is None:
+        return []
+
+    keep_loaded = []
+    candidates = []
+    keep_uuid = getattr(vae_model, "clone_base_uuid", None)
+    for loaded_model in list(current_loaded_models):
+        model = loaded_model.model
+        if model is None:
+            continue
+        model_uuid = getattr(model, "clone_base_uuid", None)
+        if model is vae_model or (keep_uuid is not None and model_uuid == keep_uuid):
+            keep_loaded.append(loaded_model)
+            continue
+        if loaded_model.device == device:
+            name = model.model.__class__.__name__ if hasattr(model, "model") else model.__class__.__name__
+            candidates.append({
+                "name": name,
+                "loaded_bytes": loaded_model.model_loaded_memory(),
+                "offloaded_bytes": loaded_model.model_offloaded_memory(),
+                "dynamic": model.is_dynamic(),
+            })
+
+    if not candidates:
+        return []
+
+    start = time.perf_counter()
+    unloaded = free_memory(1e30, device, keep_loaded=keep_loaded)
+    soft_empty_cache()
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+
+    unloaded_names = []
+    for loaded_model in unloaded:
+        model = loaded_model.model
+        if model is None:
+            continue
+        unloaded_names.append(model.model.__class__.__name__ if hasattr(model, "model") else model.__class__.__name__)
+
+    comfy.perf_telemetry.record_pre_vae_evacuation(
+        elapsed_ms,
+        device=str(device),
+        memory_required_bytes=memory_required,
+        candidate_count=len(candidates),
+        unloaded_count=len(unloaded),
+        candidates=candidates,
+        unloaded_models=unloaded_names,
+    )
+    if unloaded:
+        logging.info("Pascal autotune: evacuated {} loaded model(s) before VAE decode.".format(len(unloaded)))
+    return unloaded
 
 def unload_model_and_clones(model: ModelPatcher, unload_additional_models=True, all_devices=False):
     'Unload only model and its clones - primarily for multigpu cloning purposes.'

@@ -27,6 +27,7 @@ import yaml
 import math
 import os
 
+import comfy.perf_telemetry
 import comfy.utils
 
 from . import clip_vision
@@ -1040,30 +1041,62 @@ class VAE:
         with model_management.cuda_device_context(self.device):
             try:
                 memory_used = self.memory_used_decode(samples_in.shape, self.vae_dtype)
+                model_management.pascal_pre_vae_evacuation(self.patcher, self.device, memory_required=memory_used)
                 model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
                 free_memory = self.patcher.get_free_memory(self.device)
                 batch_number = int(free_memory / memory_used)
                 batch_number = max(1, batch_number)
+                vae_decode_signature = comfy.perf_telemetry.vae_decode_signature(
+                    self.first_stage_model.__class__.__name__,
+                    samples_in.shape,
+                    self.vae_dtype,
+                    self.device,
+                    memory_used=memory_used,
+                )
+                if comfy.perf_telemetry.vae_decode_should_tile(vae_decode_signature):
+                    logging.info("Pascal autotune: skipping regular VAE decode for a shape that previously fell back to tiled decode.")
+                    comfy.perf_telemetry.record_vae_decode_autotile_skip(
+                        vae_decode_signature,
+                        memory_used_bytes=memory_used,
+                        free_memory_bytes=free_memory,
+                    )
+                    do_tile = True
+                else:
 
-                # Pre-allocate output for VAEs that support direct buffer writes
-                preallocated = False
-                if getattr(self.first_stage_model, 'comfy_has_chunked_io', False):
-                    pixel_samples = torch.empty(self.first_stage_model.decode_output_shape(samples_in.shape), device=self.output_device, dtype=self.vae_output_dtype())
-                    preallocated = True
+                    # Pre-allocate output for VAEs that support direct buffer writes
+                    preallocated = False
+                    if getattr(self.first_stage_model, 'comfy_has_chunked_io', False):
+                        pixel_samples = torch.empty(self.first_stage_model.decode_output_shape(samples_in.shape), device=self.output_device, dtype=self.vae_output_dtype())
+                        preallocated = True
 
-                for x in range(0, samples_in.shape[0], batch_number):
-                    samples = samples_in[x:x + batch_number].to(device=self.device, dtype=self.vae_dtype)
-                    if preallocated:
-                        self.first_stage_model.decode(samples, output_buffer=pixel_samples[x:x+batch_number], **vae_options)
-                    else:
-                        out = self.first_stage_model.decode(samples, **vae_options).to(device=self.output_device, dtype=self.vae_output_dtype(), copy=True)
-                        if pixel_samples is None:
-                            pixel_samples = torch.empty((samples_in.shape[0],) + tuple(out.shape[1:]), device=self.output_device, dtype=self.vae_output_dtype())
-                        pixel_samples[x:x+batch_number].copy_(out)
-                        del out
-                    self.process_output(pixel_samples[x:x+batch_number])
+                    for x in range(0, samples_in.shape[0], batch_number):
+                        samples = samples_in[x:x + batch_number].to(device=self.device, dtype=self.vae_dtype)
+                        if preallocated:
+                            self.first_stage_model.decode(samples, output_buffer=pixel_samples[x:x+batch_number], **vae_options)
+                        else:
+                            out = self.first_stage_model.decode(samples, **vae_options).to(device=self.output_device, dtype=self.vae_output_dtype(), copy=True)
+                            if pixel_samples is None:
+                                pixel_samples = torch.empty((samples_in.shape[0],) + tuple(out.shape[1:]), device=self.output_device, dtype=self.vae_output_dtype())
+                            pixel_samples[x:x+batch_number].copy_(out)
+                            del out
+                        self.process_output(pixel_samples[x:x+batch_number])
             except Exception as e:
                 model_management.raise_non_oom(e)
+                try:
+                    vae_decode_signature
+                except NameError:
+                    vae_decode_signature = comfy.perf_telemetry.vae_decode_signature(
+                        self.first_stage_model.__class__.__name__,
+                        samples_in.shape,
+                        self.vae_dtype,
+                        self.device,
+                    )
+                comfy.perf_telemetry.record_vae_decode_oom(
+                    vae_decode_signature,
+                    memory_used_bytes=locals().get("memory_used", None),
+                    free_memory_bytes=locals().get("free_memory", None),
+                    exception_type=e.__class__.__name__,
+                )
                 logging.warning("Warning: Ran out of memory when regular VAE decoding, retrying with tiled VAE decoding.")
                 #NOTE: We don't know what tensors were allocated to stack variables at the time of the
                 #exception and the exception itself refs them all until we get out of this except block.
@@ -1089,6 +1122,7 @@ class VAE:
     def decode_tiled(self, samples, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
         self.throw_exception_if_invalid()
         memory_used = self.memory_used_decode(samples.shape, self.vae_dtype) #TODO: calculate mem required for tile
+        model_management.pascal_pre_vae_evacuation(self.patcher, self.device, memory_required=memory_used)
         model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
         dims = samples.ndim - 2
         args = {}

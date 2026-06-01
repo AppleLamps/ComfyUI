@@ -36,6 +36,7 @@ import comfy.ops
 import comfy.patcher_extension
 import comfy.pinned_memory
 import comfy.utils
+import comfy.vbar_residency
 import comfy_aimdo.host_buffer
 from comfy.comfy_types import UnetWrapperFunction
 from comfy.quant_ops import QuantizedTensor
@@ -1881,12 +1882,14 @@ class ModelPatcherDynamic(ModelPatcher):
                         if hasattr(m, "_v"):
                             comfy_aimdo.model_vbar.vbar_unpin(m._v)
                             delattr(m, "_v")
+                        comfy.vbar_residency.apply_module_plan(m, 0)
                         force_load_param(self, "weight", device_to)
                         force_load_param(self, "bias", device_to)
                     else:
                         if vbar is not None and not hasattr(m, "_v"):
                             m._v = vbar.alloc(v_weight_size)
                         allocated_size += v_weight_size
+                        comfy.vbar_residency.apply_module_plan(m, v_weight_size)
 
                     for param in params:
                         if param not in ("weight", "bias"):
@@ -1920,6 +1923,8 @@ class ModelPatcherDynamic(ModelPatcher):
             level = logging.DEBUG if in_loop and getattr(self, "_last_prepare_log_key", None) == log_key else logging.INFO
             self._last_prepare_log_key = log_key
             logging.log(level, f"Model {self.model.__class__.__name__} prepared for dynamic VRAM loading. {allocated_size // (1024 ** 2)}MB Staged. {num_patches} patches attached.{force_load_stat}")
+            if vbar is not None:
+                comfy.vbar_residency.apply_vbar_watermark(vbar)
 
             self.model.device = device_to
             self.model.current_weight_patches_uuid = self.patches_uuid
