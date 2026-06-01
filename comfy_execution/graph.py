@@ -103,6 +103,25 @@ def get_input_info(
     #     input_type = IO.Combo.io_type
     return input_type, input_category, extra_info
 
+def estimate_output_memory_bytes(value):
+    if value is None:
+        return 0
+    if hasattr(value, "outputs"):
+        return estimate_output_memory_bytes(value.outputs)
+    if isinstance(value, dict):
+        return sum(estimate_output_memory_bytes(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return sum(estimate_output_memory_bytes(v) for v in value)
+    numel = getattr(value, "numel", None)
+    element_size = getattr(value, "element_size", None)
+    device_type = getattr(getattr(value, "device", None), "type", None)
+    if device_type in ("cpu", "cuda") and callable(numel) and callable(element_size):
+        try:
+            return int(numel()) * int(element_size())
+        except Exception:
+            return 0
+    return 0
+
 class TopologicalSort:
     def __init__(self, dynprompt):
         self.dynprompt = dynprompt
@@ -205,6 +224,22 @@ class ExecutionList(TopologicalSort):
     def is_cached(self, node_id):
         return self.output_cache.get_local(node_id) is not None
 
+    def _get_class_def(self, node_id):
+        class_type = self.dynprompt.get_node(node_id)["class_type"]
+        return nodes.NODE_CLASS_MAPPINGS[class_type]
+
+    def is_output_node(self, node_id):
+        class_def = self._get_class_def(node_id)
+        return getattr(class_def, 'OUTPUT_NODE', False) == True
+
+    def has_intermediate_output(self, node_id):
+        class_def = self._get_class_def(node_id)
+        return getattr(class_def, 'HAS_INTERMEDIATE_OUTPUT', False) == True
+
+    def is_async_node(self, node_id):
+        class_def = self._get_class_def(node_id)
+        return inspect.iscoroutinefunction(getattr(class_def, class_def.FUNCTION))
+
     def cache_link(self, from_node_id, to_node_id):
         if to_node_id not in self.execution_cache:
             self.execution_cache[to_node_id] = {}
@@ -271,35 +306,21 @@ class ExecutionList(TopologicalSort):
         # Technically this has no effect on the overall length of execution, but it feels better as a user
         # for a PreviewImage to display a result as soon as it can
         # Some other heuristics could probably be used here to improve the UX further.
-        def is_output(node_id):
-            class_type = self.dynprompt.get_node(node_id)["class_type"]
-            class_def = nodes.NODE_CLASS_MAPPINGS[class_type]
-            if hasattr(class_def, 'OUTPUT_NODE') and class_def.OUTPUT_NODE == True:
-                return True
-            return False
-
-        # If an available node is async, do that first.
-        # This will execute the asynchronous function earlier, reducing the overall time.
-        def is_async(node_id):
-            class_type = self.dynprompt.get_node(node_id)["class_type"]
-            class_def = nodes.NODE_CLASS_MAPPINGS[class_type]
-            return inspect.iscoroutinefunction(getattr(class_def, class_def.FUNCTION))
-
         for node_id in node_list:
-            if is_output(node_id) or is_async(node_id):
+            if self.is_output_node(node_id) or self.is_async_node(node_id):
                 return node_id
 
         #This should handle the VAEDecode -> preview case
         for node_id in node_list:
             for blocked_node_id in self.blocking[node_id]:
-                if is_output(blocked_node_id):
+                if self.is_output_node(blocked_node_id):
                     return node_id
 
         #This should handle the VAELoader -> VAEDecode -> preview case
         for node_id in node_list:
             for blocked_node_id in self.blocking[node_id]:
                 for blocked_node_id1 in self.blocking[blocked_node_id]:
-                    if is_output(blocked_node_id1):
+                    if self.is_output_node(blocked_node_id1):
                         return node_id
 
         #TODO: this function should be improved
@@ -334,3 +355,70 @@ class ExecutionList(TopologicalSort):
                 del blocked_by[node_id]
             to_remove = [node_id for node_id in blocked_by if len(blocked_by[node_id]) == 0]
         return list(blocked_by.keys())
+
+class MemoryAwareExecutionList(ExecutionList):
+    def __init__(self, dynprompt, output_cache, preserve_node_ids=None):
+        super().__init__(dynprompt, output_cache)
+        self.preserve_node_ids = set(preserve_node_ids or [])
+        self.live_input_consumers = {}
+        self.node_input_sources = {}
+
+    def add_strong_link(self, from_node_id, from_socket, to_node_id):
+        sources = self.node_input_sources.setdefault(to_node_id, set())
+        if from_node_id not in sources:
+            sources.add(from_node_id)
+            self.live_input_consumers[from_node_id] = self.live_input_consumers.get(from_node_id, 0) + 1
+        super().add_strong_link(from_node_id, from_socket, to_node_id)
+
+    def _can_drop_node(self, node_id, cached=None):
+        if node_id in self.preserve_node_ids:
+            return False
+        if not self.dynprompt.has_node(node_id):
+            return False
+        if self.is_output_node(node_id) or self.has_intermediate_output(node_id):
+            return False
+        if cached is None:
+            cached = self.output_cache.get_local(node_id)
+        if cached is not None and getattr(cached, "ui", None) is not None:
+            return False
+        return True
+
+    def memory_release_score(self, node_id):
+        score = 0
+        for source_node_id in self.node_input_sources.get(node_id, ()):
+            if self.live_input_consumers.get(source_node_id, 0) != 1:
+                continue
+            cached = self.output_cache.get_local(source_node_id)
+            if cached is None or not self._can_drop_node(source_node_id, cached):
+                continue
+            score += estimate_output_memory_bytes(cached)
+        score -= estimate_output_memory_bytes(self.output_cache.get_local(node_id))
+        return score
+
+    def ux_friendly_pick_node(self, node_list):
+        if len(node_list) <= 1:
+            return super().ux_friendly_pick_node(node_list)
+
+        best_score = max(self.memory_release_score(node_id) for node_id in node_list)
+        best_nodes = [node_id for node_id in node_list if self.memory_release_score(node_id) == best_score]
+        return super().ux_friendly_pick_node(best_nodes)
+
+    def complete_node_execution(self):
+        node_id = self.staged_node_id
+        super().complete_node_execution()
+        released = []
+        for source_node_id in self.node_input_sources.pop(node_id, ()):
+            remaining = max(0, self.live_input_consumers.get(source_node_id, 0) - 1)
+            if remaining > 0:
+                self.live_input_consumers[source_node_id] = remaining
+                continue
+            self.live_input_consumers.pop(source_node_id, None)
+            cached = self.output_cache.get_local(source_node_id)
+            if cached is None or not self._can_drop_node(source_node_id, cached):
+                continue
+            if self.output_cache.delete_local(source_node_id):
+                released.append(source_node_id)
+                self.execution_cache_listeners.pop(source_node_id, None)
+                for cache in self.execution_cache.values():
+                    cache.pop(source_node_id, None)
+        return released

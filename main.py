@@ -300,8 +300,17 @@ def prompt_worker(q, server_instance):
         cache_type = execution.CacheType.LRU
     elif args.cache_none:
         cache_type = execution.CacheType.NONE
+    elif args.cache_vram_demote:
+        cache_type = execution.CacheType.VRAM_DEMOTE
 
-    e = execution.PromptExecutor(server_instance, cache_type=cache_type, cache_args={ "lru" : args.cache_lru, "ram" : cache_ram, "ram_inactive" : cache_ram_inactive } )
+    e = execution.PromptExecutor(server_instance, cache_type=cache_type, cache_args={
+        "lru": args.cache_lru,
+        "ram": cache_ram,
+        "ram_inactive": cache_ram_inactive,
+        "vram_demote_floor_mb": args.cache_vram_demote_floor_mb,
+        "vram_demote_min_tensor_mb": args.cache_vram_demote_min_tensor_mb,
+        "vram_demote_stats": args.cache_vram_demote_stats,
+    })
     last_gc_collect = 0
     need_gc = False
     gc_collect_interval = 10.0

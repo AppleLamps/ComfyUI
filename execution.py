@@ -29,11 +29,13 @@ from comfy_execution.caching import (
     HierarchicalCache,
     LRUCache,
     RAMPressureCache,
+    DemotingVRAMCache,
 )
 from comfy_execution.graph import (
     DynamicPrompt,
     ExecutionBlocker,
     ExecutionList,
+    MemoryAwareExecutionList,
     get_input_info,
 )
 from comfy_execution.graph_utils import GraphBuilder, is_link
@@ -107,6 +109,7 @@ class CacheType(Enum):
     LRU = 1
     NONE = 2
     RAM_PRESSURE = 3
+    VRAM_DEMOTE = 4
 
 
 class CacheSet:
@@ -118,6 +121,10 @@ class CacheSet:
             cache_ram = cache_args.get("ram", 16.0)
             self.init_ram_cache(cache_ram)
             logging.info("Using RAM pressure cache.")
+        elif cache_type == CacheType.VRAM_DEMOTE:
+            cache_ram = cache_args.get("ram", 16.0)
+            self.init_vram_demote_cache(cache_ram, cache_args)
+            logging.info("Using VRAM demotion cache.")
         elif cache_type == CacheType.LRU:
             cache_size = cache_args.get("lru", 0)
             self.init_lru_cache(cache_size)
@@ -138,6 +145,16 @@ class CacheSet:
 
     def init_ram_cache(self, min_headroom):
         self.outputs = RAMPressureCache(CacheKeySetInputSignature, enable_providers=True)
+        self.objects = HierarchicalCache(CacheKeySetID)
+
+    def init_vram_demote_cache(self, min_headroom, cache_args):
+        self.outputs = DemotingVRAMCache(
+            CacheKeySetInputSignature,
+            vram_floor_mb=cache_args.get("vram_demote_floor_mb", None),
+            min_tensor_mb=cache_args.get("vram_demote_min_tensor_mb", 4.0),
+            stats_path=cache_args.get("vram_demote_stats", None),
+            enable_providers=True,
+        )
         self.objects = HierarchicalCache(CacheKeySetID)
 
     def init_null_cache(self):
@@ -729,7 +746,8 @@ class PromptExecutor:
         self._notify_prompt_lifecycle("start", prompt_id)
         ram_headroom = int(self.cache_args["ram"] * (1024 ** 3))
         ram_inactive_headroom = int(self.cache_args["ram_inactive"] * (1024 ** 3))
-        ram_release_callback = self.caches.outputs.ram_release if self.cache_type == CacheType.RAM_PRESSURE else None
+        pressure_cache = self.cache_type in (CacheType.RAM_PRESSURE, CacheType.VRAM_DEMOTE)
+        ram_release_callback = self.caches.outputs.ram_release if pressure_cache else None
         comfy.memory_management.set_ram_cache_release_state(ram_release_callback, ram_headroom)
 
         try:
@@ -741,15 +759,23 @@ class PromptExecutor:
                 for cache in self.caches.all:
                     await cache.set_prompt(dynamic_prompt, prompt.keys(), is_changed_cache)
                     cache.clean_unused()
+                if hasattr(self.caches.outputs, "configure_demotion"):
+                    self.caches.outputs.configure_demotion(dynamic_prompt, execute_outputs)
 
                 node_ids = list(prompt.keys())
-                cache_results = await asyncio.gather(
-                    *(self.caches.outputs.get(node_id) for node_id in node_ids)
-                )
-                cached_nodes = [
-                    node_id for node_id, result in zip(node_ids, cache_results)
-                    if result is not None
-                ]
+                if self.cache_type == CacheType.VRAM_DEMOTE:
+                    cached_nodes = [
+                        node_id for node_id in node_ids
+                        if self.caches.outputs.has_local(node_id)
+                    ]
+                else:
+                    cache_results = await asyncio.gather(
+                        *(self.caches.outputs.get(node_id) for node_id in node_ids)
+                    )
+                    cached_nodes = [
+                        node_id for node_id, result in zip(node_ids, cache_results)
+                        if result is not None
+                    ]
 
                 comfy.model_management.cleanup_models_gc()
                 self.add_message("execution_cached",
@@ -759,7 +785,10 @@ class PromptExecutor:
                 pending_async_nodes = {} # TODO - Unify this with pending_subgraph_results
                 ui_node_outputs = {}
                 executed = set()
-                execution_list = ExecutionList(dynamic_prompt, self.caches.outputs)
+                if pressure_cache:
+                    execution_list = MemoryAwareExecutionList(dynamic_prompt, self.caches.outputs, execute_outputs)
+                else:
+                    execution_list = ExecutionList(dynamic_prompt, self.caches.outputs)
                 current_outputs = self.caches.outputs.all_node_ids()
                 for node_id in list(execute_outputs):
                     execution_list.add_node(node_id)
@@ -781,8 +810,10 @@ class PromptExecutor:
                     else: # result == ExecutionResult.SUCCESS:
                         execution_list.complete_node_execution()
 
-                    if self.cache_type == CacheType.RAM_PRESSURE:
+                    if pressure_cache:
                         ram_release_callback(ram_inactive_headroom)
+                        if hasattr(self.caches.outputs, "demote_vram"):
+                            self.caches.outputs.demote_vram(execution_list=execution_list)
                         ram_shortfall = ram_headroom - psutil.virtual_memory().available
                         freed = comfy.model_management.free_pins(ram_shortfall + 512 * (1024 ** 2))
                         if freed < ram_shortfall:
@@ -817,6 +848,8 @@ class PromptExecutor:
                 if comfy.model_management.DISABLE_SMART_MEMORY:
                     comfy.model_management.unload_all_models()
         finally:
+            if hasattr(self.caches.outputs, "flush_demote_stats"):
+                self.caches.outputs.flush_demote_stats()
             comfy.memory_management.set_ram_cache_release_state(None, 0)
             self._notify_prompt_lifecycle("end", prompt_id)
 

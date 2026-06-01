@@ -115,6 +115,10 @@ cache_group.add_argument("--cache-ram", nargs='*', type=float, default=[], metav
 cache_group.add_argument("--cache-classic", action="store_true", help="Use the old style (aggressive) caching.")
 cache_group.add_argument("--cache-lru", type=int, default=0, help="Use LRU caching with a maximum of N node results cached. May use more RAM/VRAM.")
 cache_group.add_argument("--cache-none", action="store_true", help="Reduced RAM/VRAM usage at the expense of executing every node for each run.")
+cache_group.add_argument("--cache-vram-demote", action="store_true", help="Experimental RAM pressure cache that demotes large cached CUDA outputs to CPU when free VRAM drops below a floor.")
+parser.add_argument("--cache-vram-demote-floor-mb", type=float, default=None, help="Experimental free VRAM floor in MB for CUDA output demotion. Defaults to the minimum inference memory.")
+parser.add_argument("--cache-vram-demote-min-tensor-mb", type=float, default=4.0, help="Experimental minimum CUDA tensor size in MB eligible for cache demotion.")
+parser.add_argument("--cache-vram-demote-stats", type=str, default=None, help="Experimental JSONL output path for CUDA output demotion cache counters.")
 
 attn_group = parser.add_mutually_exclusive_group()
 attn_group.add_argument("--use-split-cross-attention", action="store_true", help="Use the split cross attention optimization. Ignored when xformers is used.")

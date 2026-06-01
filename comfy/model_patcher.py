@@ -34,6 +34,7 @@ import comfy.lora
 import comfy.model_management
 import comfy.ops
 import comfy.patcher_extension
+import comfy.pinned_memory
 import comfy.utils
 import comfy_aimdo.host_buffer
 from comfy.comfy_types import UnetWrapperFunction
@@ -1963,6 +1964,7 @@ class ModelPatcherDynamic(ModelPatcher):
                 if torch.cuda.cudart().cudaHostUnregister(module._pin.data_ptr()) != 0:
                     comfy.model_management.discard_cuda_async_error()
                     continue
+                comfy.pinned_memory.close_pin_lifetime(module)
                 module._pin_registered = False
                 comfy.model_management.TOTAL_PINNED_MEMORY = max(0, comfy.model_management.TOTAL_PINNED_MEMORY - size)
                 pinned_size[0] = max(0, pinned_size[0] - size)
@@ -1980,6 +1982,7 @@ class ModelPatcherDynamic(ModelPatcher):
             while len(stack) > 0:
                 module, offset = stack.pop()
                 size = module._pin.numel() * module._pin.element_size()
+                comfy.pinned_memory.close_pin_lifetime(module)
                 module._pin_balancer_entry[-1] = None
                 del module._pin_balancer_entry
                 del module._pin

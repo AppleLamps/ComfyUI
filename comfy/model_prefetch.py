@@ -8,6 +8,7 @@ import comfy_aimdo.model_vbar
 import comfy.memory_management
 import comfy.model_management
 import comfy.ops
+import comfy.pinned_memory
 
 PREFETCH_QUEUES = []
 
@@ -97,12 +98,17 @@ class AdaptivePrefetchQueue:
         self.window = []
         self.pin_failures_start = comfy.model_management.get_dynamic_vbar_prefetch_pin_register_failed()
         self.last_pin_failures = self.pin_failures_start
+        self.last_pin_telemetry = comfy.pinned_memory.get_pin_telemetry_snapshot()
         self.stats = {
             "prefetch_started": 0,
             "prefetch_consumed_hot": 0,
             "prefetch_consumed_late": 0,
             "prefetch_discarded": 0,
             "pin_register_failed": 0,
+            "pin_stolen_from": 0,
+            "pin_stolen_to": 0,
+            "pin_suppressed": 0,
+            "pin_churn_family_count": 0,
             "avg_wait_stream_ms": 0.0,
             "free_vram_min": None,
         }
@@ -129,6 +135,7 @@ class AdaptivePrefetchQueue:
         self._consume(entry)
         self._sample_free_vram()
         self._update_pin_failures()
+        self._update_pin_churn()
         self._adapt()
         self._schedule_ahead(current_index)
 
@@ -143,6 +150,7 @@ class AdaptivePrefetchQueue:
             cleanup_prefetched_modules(entry.comfy_modules)
         self.entries.clear()
         self._update_pin_failures()
+        self._update_pin_churn()
         self._flush_stats() if flush else None
         self.finished = True
 
@@ -164,7 +172,7 @@ class AdaptivePrefetchQueue:
             self.stats["avg_wait_stream_ms"] = sum(self.wait_stream_samples) / len(self.wait_stream_samples)
 
         self.last_consumed = entry
-        self.window.append({"late": late, "discarded": 0, "pin_failed": 0, "vram_low": self._vram_low()})
+        self.window.append({"late": late, "discarded": 0, "pin_failed": 0, "pin_churn": 0, "vram_low": self._vram_low()})
         self.window = self.window[-8:]
 
     def _discard_stale(self, current_index):
@@ -175,7 +183,7 @@ class AdaptivePrefetchQueue:
             entry = self.entries.pop(index)
             cleanup_prefetched_modules(entry.comfy_modules)
             self.stats["prefetch_discarded"] += 1
-        self.window.append({"late": 0, "discarded": len(stale_indexes), "pin_failed": 0, "vram_low": self._vram_low()})
+        self.window.append({"late": 0, "discarded": len(stale_indexes), "pin_failed": 0, "pin_churn": 0, "vram_low": self._vram_low()})
         self.window = self.window[-8:]
 
     def _schedule_ahead(self, current_index):
@@ -244,12 +252,29 @@ class AdaptivePrefetchQueue:
                 self.window[-1]["pin_failed"] += delta
         self.last_pin_failures = current
 
+    def _update_pin_churn(self):
+        current = comfy.pinned_memory.get_pin_telemetry_snapshot()
+        churn_delta = 0
+        for key in ("pin_stolen_from", "pin_stolen_to", "pin_suppressed"):
+            delta = current.get(key, 0) - self.last_pin_telemetry.get(key, 0)
+            if delta > 0:
+                self.stats[key] += delta
+                churn_delta += delta
+        self.stats["pin_churn_family_count"] = current.get("pin_churn_family_count", 0)
+        if churn_delta > 0:
+            if self.window:
+                self.window[-1]["pin_churn"] = self.window[-1].get("pin_churn", 0) + churn_delta
+            else:
+                self.window.append({"late": 0, "discarded": 0, "pin_failed": 0, "pin_churn": churn_delta, "vram_low": self._vram_low()})
+                self.window = self.window[-8:]
+        self.last_pin_telemetry = current
+
     def _record_pin_pressure(self):
         self.stats["pin_register_failed"] += 1
         if self.window:
             self.window[-1]["pin_failed"] += 1
         else:
-            self.window.append({"late": 0, "discarded": 0, "pin_failed": 1, "vram_low": self._vram_low()})
+            self.window.append({"late": 0, "discarded": 0, "pin_failed": 1, "pin_churn": 0, "vram_low": self._vram_low()})
         self.window = self.window[-8:]
 
     def _adapt(self):
@@ -258,10 +283,11 @@ class AdaptivePrefetchQueue:
 
         recent_late = sum(item["late"] for item in self.window)
         recent_pin_failed = sum(item["pin_failed"] for item in self.window)
+        recent_pin_churn = sum(item.get("pin_churn", 0) for item in self.window)
         recent_discarded = sum(item["discarded"] for item in self.window)
         vram_low = self._vram_low() or any(item["vram_low"] for item in self.window)
 
-        if vram_low or recent_pin_failed > 0 or recent_discarded > 0:
+        if vram_low or recent_pin_failed > 0 or recent_pin_churn > 0 or recent_discarded > 0:
             self.depth = max(0, self.depth - 1)
         elif recent_late > 0:
             self.depth = min(2, self.depth + 1)

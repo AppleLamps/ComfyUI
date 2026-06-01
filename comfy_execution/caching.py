@@ -1,6 +1,8 @@
 import asyncio
 import bisect
 import itertools
+import json
+import os
 import psutil
 import time
 import torch
@@ -207,10 +209,30 @@ class BasicCache:
             return self.cache[cache_key]
         return None
 
+    def has_local(self, node_id):
+        if not self.initialized:
+            return False
+        cache_key = self.cache_key_set.get_data_key(node_id)
+        return cache_key in self.cache
+
     def set_local(self, node_id, value):
         assert self.initialized
         cache_key = self.cache_key_set.get_data_key(node_id)
         self.cache[cache_key] = value
+
+    def _delete_cache_key(self, cache_key):
+        if cache_key in self.cache:
+            del self.cache[cache_key]
+            return True
+        return False
+
+    def delete_local(self, node_id):
+        if not self.initialized:
+            return False
+        cache_key = self.cache_key_set.get_data_key(node_id)
+        if cache_key is None:
+            return False
+        return self._delete_cache_key(cache_key)
 
     async def _set_immediate(self, node_id, value):
         assert self.initialized
@@ -392,6 +414,12 @@ class HierarchicalCache(BasicCache):
             return None
         return BasicCache.get_local(cache, node_id)
 
+    def has_local(self, node_id):
+        cache = self._get_cache_for(node_id)
+        if cache is None:
+            return False
+        return BasicCache.has_local(cache, node_id)
+
     async def set(self, node_id, value):
         cache = self._get_cache_for(node_id)
         assert cache is not None
@@ -401,6 +429,12 @@ class HierarchicalCache(BasicCache):
         cache = self._get_cache_for(node_id)
         assert cache is not None
         BasicCache.set_local(cache, node_id, value)
+
+    def delete_local(self, node_id):
+        cache = self._get_cache_for(node_id)
+        if cache is None:
+            return False
+        return BasicCache.delete_local(cache, node_id)
 
     async def ensure_subcache_for(self, node_id, children_ids):
         cache = self._get_cache_for(node_id)
@@ -427,11 +461,17 @@ class NullCache:
     def get_local(self, node_id):
         return None
 
+    def has_local(self, node_id):
+        return False
+
     async def set(self, node_id, value):
         pass
 
     def set_local(self, node_id, value):
         pass
+
+    def delete_local(self, node_id):
+        return False
 
     async def ensure_subcache_for(self, node_id, children_ids):
         return self
@@ -479,6 +519,12 @@ class LRUCache(BasicCache):
         self._mark_used(node_id)
         BasicCache.set_local(self, node_id, value)
 
+    def _delete_cache_key(self, cache_key):
+        deleted = BasicCache._delete_cache_key(self, cache_key)
+        self.used_generation.pop(cache_key, None)
+        self.children.pop(cache_key, None)
+        return deleted
+
     async def ensure_subcache_for(self, node_id, children_ids):
         # Just uses subcaches for tracking 'live' nodes
         await super()._ensure_subcache(node_id, children_ids)
@@ -524,6 +570,11 @@ class RAMPressureCache(LRUCache):
         self.timestamps[self.cache_key_set.get_data_key(node_id)] = time.time()
         super().set_local(node_id, value)
 
+    def _delete_cache_key(self, cache_key):
+        deleted = super()._delete_cache_key(cache_key)
+        self.timestamps.pop(cache_key, None)
+        return deleted
+
     def ram_release(self, target, free_active=False):
         if psutil.virtual_memory().available >= target:
             return
@@ -557,7 +608,286 @@ class RAMPressureCache(LRUCache):
 
         while psutil.virtual_memory().available < target and clean_list:
             _, _, key = clean_list.pop()
-            del self.cache[key]
-            self.used_generation.pop(key, None)
-            self.timestamps.pop(key, None)
-            self.children.pop(key, None)
+            self._delete_cache_key(key)
+
+class DemotedTensor:
+    def __init__(self, cpu_tensor, original_device, original_dtype, original_shape, nbytes):
+        self.cpu_tensor = cpu_tensor
+        self.original_device = original_device
+        self.original_dtype = original_dtype
+        self.original_shape = original_shape
+        self.nbytes = nbytes
+
+    def restore(self, non_blocking=False):
+        return self.cpu_tensor.to(device=self.original_device, dtype=self.original_dtype, non_blocking=non_blocking)
+
+
+class DemotingVRAMCache(RAMPressureCache):
+    def __init__(self, key_class, vram_floor_mb=None, min_tensor_mb=4.0, stats_path=None, enable_providers=False):
+        super().__init__(key_class, enable_providers=enable_providers)
+        self.vram_floor_mb = vram_floor_mb
+        self.min_tensor_bytes = int(min_tensor_mb * 1024 * 1024)
+        self.stats_path = stats_path
+        self.preserve_node_ids = set()
+        self.stats = {
+            "demote_attempted": 0,
+            "demoted_entries": 0,
+            "demote_skipped_small": 0,
+            "demote_skipped_live": 0,
+            "cuda_bytes_demoted": 0,
+            "cuda_bytes_restored": 0,
+            "cache_hits_demoted": 0,
+            "avg_restore_ms": 0.0,
+            "free_vram_min": None,
+        }
+        self.restore_ms_samples = []
+
+    def configure_demotion(self, dynprompt, preserve_node_ids):
+        self.dynprompt = dynprompt
+        self.preserve_node_ids = set(preserve_node_ids or [])
+
+    def _is_cuda_tensor(self, value):
+        return isinstance(value, torch.Tensor) and value.device.type == "cuda"
+
+    def _tensor_nbytes(self, tensor):
+        return int(tensor.numel()) * int(tensor.element_size())
+
+    def _vram_floor(self):
+        if self.vram_floor_mb is not None:
+            return self.vram_floor_mb * 1024 * 1024
+        try:
+            import comfy.model_management
+            return comfy.model_management.minimum_inference_memory()
+        except Exception:
+            return 0
+
+    def _device_supports_non_blocking(self, device):
+        try:
+            import comfy.model_management
+            return comfy.model_management.device_supports_non_blocking(device)
+        except Exception:
+            return False
+
+    def _get_free_memory(self, device):
+        try:
+            import comfy.model_management
+            return comfy.model_management.get_free_memory(device)
+        except Exception:
+            return None
+
+    def _sample_free_vram(self, device):
+        free_vram = self._get_free_memory(device)
+        if free_vram is None:
+            return None
+        if self.stats["free_vram_min"] is None:
+            self.stats["free_vram_min"] = free_vram
+        else:
+            self.stats["free_vram_min"] = min(self.stats["free_vram_min"], free_vram)
+        return free_vram
+
+    def _find_cuda_device(self, value):
+        if self._is_cuda_tensor(value):
+            return value.device
+        if hasattr(value, "outputs"):
+            return self._find_cuda_device(value.outputs)
+        if isinstance(value, dict):
+            for item in value.values():
+                device = self._find_cuda_device(item)
+                if device is not None:
+                    return device
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                device = self._find_cuda_device(item)
+                if device is not None:
+                    return device
+        return None
+
+    def _contains_demoted(self, value):
+        if isinstance(value, DemotedTensor):
+            return True
+        if hasattr(value, "outputs"):
+            return self._contains_demoted(value.outputs)
+        if isinstance(value, dict):
+            return any(self._contains_demoted(v) for v in value.values())
+        if isinstance(value, (list, tuple)):
+            return any(self._contains_demoted(v) for v in value)
+        return False
+
+    def _is_output_node(self, node_id):
+        if not self.dynprompt or not self.dynprompt.has_node(node_id):
+            return False
+        try:
+            class_type = self.dynprompt.get_node(node_id)["class_type"]
+            class_def = nodes.NODE_CLASS_MAPPINGS[class_type]
+            return getattr(class_def, "OUTPUT_NODE", False) == True
+        except Exception:
+            return False
+
+    def _can_demote_node(self, node_id, cache_entry, execution_list=None):
+        if node_id in self.preserve_node_ids:
+            return False
+        if self._is_output_node(node_id):
+            return False
+        if getattr(cache_entry, "ui", None) is not None:
+            return False
+        if execution_list is not None and getattr(execution_list, "live_input_consumers", {}).get(node_id, 0) > 0:
+            self.stats["demote_skipped_live"] += 1
+            return False
+        return True
+
+    def _demote_value(self, value):
+        if self._is_cuda_tensor(value):
+            nbytes = self._tensor_nbytes(value)
+            if nbytes < self.min_tensor_bytes:
+                self.stats["demote_skipped_small"] += 1
+                return value, 0, False
+            cpu_tensor = value.detach().to(device="cpu", non_blocking=self._device_supports_non_blocking(value.device))
+            demoted = DemotedTensor(cpu_tensor, value.device, value.dtype, tuple(value.shape), nbytes)
+            return demoted, nbytes, True
+        if isinstance(value, dict):
+            changed = False
+            total = 0
+            result = {}
+            for key, item in value.items():
+                demoted_item, bytes_demoted, item_changed = self._demote_value(item)
+                result[key] = demoted_item
+                total += bytes_demoted
+                changed = changed or item_changed
+            return (result if changed else value), total, changed
+        if isinstance(value, tuple):
+            changed = False
+            total = 0
+            result = []
+            for item in value:
+                demoted_item, bytes_demoted, item_changed = self._demote_value(item)
+                result.append(demoted_item)
+                total += bytes_demoted
+                changed = changed or item_changed
+            return (tuple(result) if changed else value), total, changed
+        if isinstance(value, list):
+            changed = False
+            total = 0
+            result = []
+            for item in value:
+                demoted_item, bytes_demoted, item_changed = self._demote_value(item)
+                result.append(demoted_item)
+                total += bytes_demoted
+                changed = changed or item_changed
+            return (result if changed else value), total, changed
+        return value, 0, False
+
+    def _restore_value(self, value):
+        if isinstance(value, DemotedTensor):
+            restored = value.restore(non_blocking=self._device_supports_non_blocking(value.original_device))
+            return restored, value.nbytes, True
+        if isinstance(value, dict):
+            changed = False
+            total = 0
+            result = {}
+            for key, item in value.items():
+                restored_item, bytes_restored, item_changed = self._restore_value(item)
+                result[key] = restored_item
+                total += bytes_restored
+                changed = changed or item_changed
+            return (result if changed else value), total, changed
+        if isinstance(value, tuple):
+            changed = False
+            total = 0
+            result = []
+            for item in value:
+                restored_item, bytes_restored, item_changed = self._restore_value(item)
+                result.append(restored_item)
+                total += bytes_restored
+                changed = changed or item_changed
+            return (tuple(result) if changed else value), total, changed
+        if isinstance(value, list):
+            changed = False
+            total = 0
+            result = []
+            for item in value:
+                restored_item, bytes_restored, item_changed = self._restore_value(item)
+                result.append(restored_item)
+                total += bytes_restored
+                changed = changed or item_changed
+            return (result if changed else value), total, changed
+        return value, 0, False
+
+    def _restore_cache_entry(self, cache_key, cache_entry):
+        if cache_entry is None or not self._contains_demoted(cache_entry):
+            return cache_entry
+        start = time.perf_counter()
+        outputs, bytes_restored, changed = self._restore_value(cache_entry.outputs)
+        if not changed:
+            return cache_entry
+        restored_entry = cache_entry._replace(outputs=outputs)
+        self.cache[cache_key] = restored_entry
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        self.restore_ms_samples.append(elapsed_ms)
+        self.stats["avg_restore_ms"] = sum(self.restore_ms_samples) / len(self.restore_ms_samples)
+        self.stats["cuda_bytes_restored"] += bytes_restored
+        self.stats["cache_hits_demoted"] += 1
+        return restored_entry
+
+    async def _get_immediate(self, node_id):
+        cache_key = self.cache_key_set.get_data_key(node_id)
+        value = await super()._get_immediate(node_id)
+        if cache_key is None:
+            return value
+        return self._restore_cache_entry(cache_key, value)
+
+    def get_local(self, node_id):
+        if not self.initialized:
+            return None
+        cache_key = self.cache_key_set.get_data_key(node_id)
+        if cache_key is None:
+            return None
+        return self._restore_cache_entry(cache_key, self.cache.get(cache_key))
+
+    def _delete_cache_key(self, cache_key):
+        deleted = super()._delete_cache_key(cache_key)
+        return deleted
+
+    def demote_vram(self, execution_list=None):
+        device = None
+        for cache_entry in self.cache.values():
+            device = self._find_cuda_device(cache_entry)
+            if device is not None:
+                break
+        if device is None:
+            return
+
+        free_vram = self._sample_free_vram(device)
+        if free_vram is None or free_vram >= self._vram_floor():
+            return
+
+        demoted_entries = 0
+        for node_id in list(self.cache_key_set.all_node_ids()):
+            cache_key = self.cache_key_set.get_data_key(node_id)
+            if cache_key not in self.cache:
+                continue
+            cache_entry = self.cache[cache_key]
+            if not self._can_demote_node(node_id, cache_entry, execution_list=execution_list):
+                continue
+            if not self._find_cuda_device(cache_entry):
+                continue
+            self.stats["demote_attempted"] += 1
+            outputs, bytes_demoted, changed = self._demote_value(cache_entry.outputs)
+            if not changed:
+                continue
+            self.cache[cache_key] = cache_entry._replace(outputs=outputs)
+            self.stats["cuda_bytes_demoted"] += bytes_demoted
+            demoted_entries += 1
+        self.stats["demoted_entries"] += demoted_entries
+
+    def flush_demote_stats(self):
+        if not self.stats_path:
+            return
+        directory = os.path.dirname(self.stats_path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        data = {
+            "timestamp": time.time(),
+            "stats": self.stats,
+        }
+        with open(self.stats_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(data, sort_keys=True) + "\n")
